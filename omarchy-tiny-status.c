@@ -283,7 +283,7 @@ static void workspace_field(int item, const char *parent, const char *key, const
     return;
   struct workspace *w = &workspaces[item];
   if (item >= workspace_count) {
-    memset(w, 0, sizeof *w);
+    memset(&workspaces[workspace_count], 0, (item + 1 - workspace_count) * sizeof *w);
     workspace_count = item + 1;
   }
   if (strcmp(key, "id") == 0)
@@ -301,7 +301,7 @@ static void monitor_field(int item, const char *parent, const char *key, const c
     return;
   struct monitor *m = &monitors[item];
   if (item >= monitor_count) {
-    memset(m, 0, sizeof *m);
+    memset(&monitors[monitor_count], 0, (item + 1 - monitor_count) * sizeof *m);
     monitor_count = item + 1;
   }
   if (!parent[0] && strcmp(key, "name") == 0)
