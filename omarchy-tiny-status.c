@@ -69,7 +69,11 @@ static struct wl_pointer *pointer;
 // state_dir follows XDG_STATE_HOME, like Hyprland's workspace state;
 // omarchy-theme-set writes the current theme under ~/.local/state whatever
 // XDG_STATE_HOME says.
-static char state_dir[PATH_MAX], theme_dir[PATH_MAX], hypr_dir[PATH_MAX], battery[PATH_MAX];
+static char state_dir[PATH_MAX], theme_dir[PATH_MAX], hypr_dir[PATH_MAX];
+
+#define BATTERIES 4
+static char batteries[BATTERIES][64];
+static int battery_count;
 static uint32_t background = 0xff000000, foreground = 0xffffffff;
 
 struct workspace {
@@ -181,36 +185,59 @@ static void read_colors(void) {
 
 // --- Battery -----------------------------------------------------------------
 
-// The machine's own battery, not a mouse's or a headset's (scope Device).
-static void find_battery(void) {
+// The machine's own batteries, not a mouse's or a headset's (scope Device).
+// Many ThinkPads have two.
+static void find_batteries(void) {
   DIR *dir = opendir("/sys/class/power_supply");
   if (!dir)
     return;
   struct dirent *entry;
-  while ((entry = readdir(dir))) {
+  while (battery_count < BATTERIES && (entry = readdir(dir))) {
     char path[PATH_MAX], *type, *scope;
     snprintf(path, sizeof path, "/sys/class/power_supply/%s/type", entry->d_name);
     type = read_file(path);
     snprintf(path, sizeof path, "/sys/class/power_supply/%s/scope", entry->d_name);
     scope = read_file(path);
-    bool system = type && strncmp(type, "Battery", 7) == 0 && !(scope && strncmp(scope, "Device", 6) == 0);
+    if (type && strncmp(type, "Battery", 7) == 0 && !(scope && strncmp(scope, "Device", 6) == 0))
+      snprintf(batteries[battery_count++], sizeof *batteries, "%s", entry->d_name);
     free(type);
     free(scope);
-    if (system) {
-      snprintf(battery, sizeof battery, "/sys/class/power_supply/%s/capacity", entry->d_name);
-      break;
-    }
   }
   closedir(dir);
 }
 
-static int battery_percent(void) {
-  if (!battery[0])
-    return -1;
-  char *text = read_file(battery);
-  int percent = text && text[0] ? atoi(text) : -1;
+// One of a battery's readings, or -1 without it.
+static double battery_reading(int i, const char *name) {
+  char path[PATH_MAX];
+  snprintf(path, sizeof path, "/sys/class/power_supply/%s/%s", batteries[i], name);
+  char *text = read_file(path);
+  double value = text && text[0] ? atof(text) : -1;
   free(text);
-  return percent;
+  return value;
+}
+
+// How full the batteries are together: each counts for what it holds, or the
+// same as the others when one doesn't say. An empty bay isn't counted.
+static int battery_percent(void) {
+  double weighted = 0, holds = 0, plain = 0;
+  int count = 0;
+  bool sized = true;
+  for (int i = 0; i < battery_count; i++) {
+    double percent = battery_reading(i, "capacity");
+    if (percent < 0 || battery_reading(i, "present") == 0)
+      continue;
+    double full = battery_reading(i, "energy_full");
+    if (full <= 0)
+      full = battery_reading(i, "charge_full");
+    sized = sized && full > 0;
+    weighted += percent * full;
+    holds += full;
+    plain += percent;
+    count++;
+  }
+  if (count == 0)
+    return -1;
+  return (int)lround(count > 1 && sized ? weighted / holds : plain / count);
 }
 
 // --- Hyprland ----------------------------------------------------------------
@@ -865,7 +892,7 @@ int main(void) {
   if (FT_New_Face(freetype, LOGO_FONT, 0, &logo_face))
     logo_face = NULL;  // the bar without its logo
   read_colors();
-  find_battery();
+  find_batteries();
   read_hyprland();
 
   display = wl_display_connect(NULL);
