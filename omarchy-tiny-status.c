@@ -217,27 +217,33 @@ static double battery_reading(int i, const char *name) {
 }
 
 // How full the batteries are together: each counts for what it holds, or the
-// same as the others when one doesn't say. An empty bay isn't counted.
+// same as the others unless all of them say it in the same unit: energy_full
+// is in µWh, charge_full in µAh. An empty bay isn't counted.
 static int battery_percent(void) {
-  double weighted = 0, holds = 0, plain = 0;
-  int count = 0;
-  bool sized = true;
+  static const char *units[] = {"energy_full", "charge_full"};
+  double weighted[2] = {0}, holds[2] = {0}, plain = 0;
+  int count = 0, sized[2] = {0};
   for (int i = 0; i < battery_count; i++) {
     double percent = battery_reading(i, "capacity");
     if (percent < 0 || battery_reading(i, "present") == 0)
       continue;
-    double full = battery_reading(i, "energy_full");
-    if (full <= 0)
-      full = battery_reading(i, "charge_full");
-    sized = sized && full > 0;
-    weighted += percent * full;
-    holds += full;
+    for (int unit = 0; unit < 2; unit++) {
+      double full = battery_reading(i, units[unit]);
+      if (full > 0) {
+        weighted[unit] += percent * full;
+        holds[unit] += full;
+        sized[unit]++;
+      }
+    }
     plain += percent;
     count++;
   }
   if (count == 0)
     return -1;
-  return (int)lround(count > 1 && sized ? weighted / holds : plain / count);
+  for (int unit = 0; unit < 2; unit++)
+    if (sized[unit] == count)
+      return (int)lround(weighted[unit] / holds[unit]);
+  return (int)lround(plain / count);
 }
 
 // --- Hyprland ----------------------------------------------------------------
