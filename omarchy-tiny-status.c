@@ -119,13 +119,20 @@ static char *read_all(int fd) {
   size_t size = 0, cap = 4096;
   char *data = malloc(cap);
   ssize_t n = 0;
-  while (data && (n = read(fd, data + size, cap - size - 1)) > 0) {
-    size += n;
-    if (cap - size < 1024) {
-      char *bigger = realloc(data, cap *= 2);
-      if (!bigger)
-        free(data);
-      data = bigger;
+  while (data) {
+    n = read(fd, data + size, cap - size - 1);
+    if (n > 0) {
+      size += (size_t)n;
+      if (cap - size < 1024) {
+        char *bigger = realloc(data, cap *= 2);
+        if (!bigger)
+          free(data);
+        data = bigger;
+      }
+    } else if (n < 0 && errno == EINTR) {
+      continue;
+    } else {
+      break;
     }
   }
   close(fd);
@@ -155,7 +162,8 @@ static void run(const char *command) {
     _exit(0);
   }
   if (child > 0)
-    waitpid(child, NULL, 0);
+    while (waitpid(child, NULL, 0) < 0 && errno == EINTR)
+      ;
 }
 
 // --- Theme -------------------------------------------------------------------
@@ -215,13 +223,55 @@ static int battery_percent(void) {
 
 // --- Hyprland ----------------------------------------------------------------
 
+static bool send_all(int fd, const char *buf, size_t len) {
+  size_t sent = 0;
+  while (sent < len) {
+    ssize_t n = send(fd, buf + sent, len - sent, MSG_NOSIGNAL);
+    if (n > 0)
+      sent += (size_t)n;
+    else if (n < 0 && errno == EINTR)
+      continue;
+    else
+      return false;
+  }
+  return true;
+}
+
+static bool lua_escape(char *dst, size_t cap, const char *src) {
+  if (!src || !src[0] || cap == 0)
+    return false;
+  size_t out = 0;
+  for (const unsigned char *p = (const unsigned char *)src; *p; p++) {
+    if (*p < 0x20 || *p == 0x7f)
+      return false;
+    if (*p == '\\' || *p == '"') {
+      if (out + 2 >= cap)
+        return false;
+      dst[out++] = '\\';
+    } else if (out + 1 >= cap) {
+      return false;
+    }
+    dst[out++] = (char)*p;
+  }
+  dst[out] = '\0';
+  return true;
+}
+
 static char *hypr_request(const char *request) {
+  if (!hypr_dir[0])
+    return NULL;
   struct sockaddr_un addr = {.sun_family = AF_UNIX};
-  snprintf(addr.sun_path, sizeof addr.sun_path, "%s/.socket.sock", hypr_dir);
+  int path_len = snprintf(addr.sun_path, sizeof addr.sun_path, "%s/.socket.sock", hypr_dir);
+  if (path_len < 0 || (size_t)path_len >= sizeof addr.sun_path)
+    return NULL;
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
   if (fd < 0)
     return NULL;
-  if (connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0 || send(fd, request, strlen(request), MSG_NOSIGNAL) < 0) {
+  int rc;
+  do {
+    rc = connect(fd, (struct sockaddr *)&addr, sizeof addr);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0 || !send_all(fd, request, strlen(request))) {
     close(fd);
     return NULL;
   }
@@ -728,19 +778,28 @@ static void pointer_button(void *data, struct wl_pointer *p, uint32_t serial, ui
     struct hit *h = &o->hits[i];
     if (pointer_x < h->x0 || pointer_x >= h->x1)
       continue;
-    char command[512];
+    char command[512], escaped[128];
     struct monitor *m = monitor_named(o->connector);
     if (h->id == 0) {
       run(button == BTN_RIGHT ? "omarchy-launch-browser" : "omarchy-launch-terminal");
     } else if (h->shown) {
       // The layout commands act on the focused monitor's workspace.
-      snprintf(command, sizeof command, "hyprctl dispatch 'hl.dsp.focus({ monitor = \"%s\" })' >/dev/null && omarchy-hyprland-workspace-layout-toggle", o->connector);
-      run(command);
+      if (lua_escape(escaped, sizeof escaped, o->connector)) {
+        snprintf(command, sizeof command, "dispatch hl.dsp.focus({ monitor = \"%s\" })", escaped);
+        char *reply = hypr_request(command);
+        bool ok = reply && (strcmp(reply, "ok") == 0 || strcmp(reply, "ok\n") == 0);
+        free(reply);
+        if (ok)
+          run("omarchy-hyprland-workspace-layout-toggle");
+      }
     } else {
-      if (block_of(h->id) == monitor_block(o->connector, m))
-        snprintf(command, sizeof command, "dispatch o.workspaces.focus(%d, \"%s\")", (h->id - 1) % SLOTS + 1, o->connector);
-      else
+      if (block_of(h->id) == monitor_block(o->connector, m)) {
+        if (!lua_escape(escaped, sizeof escaped, o->connector))
+          return;
+        snprintf(command, sizeof command, "dispatch o.workspaces.focus(%d, \"%s\")", (h->id - 1) % SLOTS + 1, escaped);
+      } else {
         snprintf(command, sizeof command, "dispatch hl.dsp.focus({ workspace = \"%d\" })", h->id);
+      }
       free(hypr_request(command));
     }
     return;
@@ -812,13 +871,37 @@ static const struct wl_registry_listener registry_listener = {registry_global, r
 
 // --- Main loop ---------------------------------------------------------------
 
+#define EVENTS_RECONNECT_BASE_MS 1000
+#define EVENTS_RECONNECT_MAX_MS 30000
+
+static int64_t monotonic_ms(void) {
+  struct timespec now;
+  clock_gettime(CLOCK_MONOTONIC, &now);
+  return (int64_t)now.tv_sec * 1000 + now.tv_nsec / 1000000;
+}
+
 static int hypr_events(void) {
+  if (!hypr_dir[0])
+    return -1;
   struct sockaddr_un addr = {.sun_family = AF_UNIX};
-  snprintf(addr.sun_path, sizeof addr.sun_path, "%s/.socket2.sock", hypr_dir);
+  int path_len = snprintf(addr.sun_path, sizeof addr.sun_path, "%s/.socket2.sock", hypr_dir);
+  if (path_len < 0 || (size_t)path_len >= sizeof addr.sun_path)
+    return -1;
   int fd = socket(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0);
-  if (fd >= 0 && connect(fd, (struct sockaddr *)&addr, sizeof addr) < 0) {
+  if (fd < 0)
+    return -1;
+  int rc;
+  do {
+    rc = connect(fd, (struct sockaddr *)&addr, sizeof addr);
+  } while (rc < 0 && errno == EINTR);
+  if (rc < 0) {
     close(fd);
-    fd = -1;
+    return -1;
+  }
+  int flags = fcntl(fd, F_GETFL, 0);
+  if (flags < 0 || fcntl(fd, F_SETFL, flags | O_NONBLOCK) < 0) {
+    close(fd);
+    return -1;
   }
   return fd;
 }
@@ -899,6 +982,8 @@ int main(void) {
   arm_clock(clock);
 
   int events = hypr_events();
+  int reconnect_ms = EVENTS_RECONNECT_BASE_MS;
+  int64_t reconnect_at = events < 0 && hypr_dir[0] ? monotonic_ms() + reconnect_ms : 0;
   char line[4096];
   size_t line_length = 0;
 
@@ -923,7 +1008,12 @@ int main(void) {
       }
       fds[0].events |= POLLOUT;
     }
-    if (poll(fds, 4, -1) < 0) {
+    int timeout = -1;
+    if (events < 0 && hypr_dir[0]) {
+      int64_t remaining = reconnect_at - monotonic_ms();
+      timeout = remaining <= 0 ? 0 : remaining > INT_MAX ? INT_MAX : (int)remaining;
+    }
+    if (poll(fds, 4, timeout) < 0) {
       wl_display_cancel_read(display);
       if (errno == EINTR)
         continue;
@@ -942,26 +1032,61 @@ int main(void) {
 
     bool redraw = false;
 
-    if (fds[1].revents & (POLLIN | POLLHUP | POLLERR)) {
+    if (events >= 0 && (fds[1].revents & (POLLIN | POLLHUP | POLLERR))) {
       char buffer[4096];
-      ssize_t n = read(events, buffer, sizeof buffer);
-      if (n <= 0) {
+      bool changed = false;
+      bool disconnected = false;
+      for (;;) {
+        ssize_t n = read(events, buffer, sizeof buffer);
+        if (n > 0) {
+          for (ssize_t i = 0; i < n; i++) {
+            if (buffer[i] == '\n') {
+              line[line_length] = '\0';
+              changed |= workspace_event(line);
+              line_length = 0;
+            } else if (line_length < sizeof line - 1) {
+              line[line_length++] = buffer[i];
+            }
+          }
+        } else if (n < 0 && errno == EINTR) {
+          continue;
+        } else if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK)) {
+          if (fds[1].revents & (POLLHUP | POLLERR))
+            disconnected = true;
+          break;
+        } else {
+          disconnected = true;
+          break;
+        }
+      }
+      if (disconnected) {
         close(events);
         fds[1].fd = events = -1;
-      }
-      bool changed = false;
-      for (ssize_t i = 0; i < n; i++) {
-        if (buffer[i] == '\n') {
-          line[line_length] = '\0';
-          changed |= workspace_event(line);
-          line_length = 0;
-        } else if (line_length < sizeof line - 1) {
-          line[line_length++] = buffer[i];
-        }
+        line_length = 0;
+        reconnect_ms = EVENTS_RECONNECT_BASE_MS;
+        reconnect_at = hypr_dir[0] ? monotonic_ms() + reconnect_ms : 0;
       }
       if (changed) {
         read_hyprland();
         redraw = true;
+      }
+    }
+
+    if (events < 0 && hypr_dir[0] && monotonic_ms() >= reconnect_at) {
+      events = hypr_events();
+      if (events >= 0) {
+        fds[1].fd = events;
+        line_length = 0;
+        reconnect_ms = EVENTS_RECONNECT_BASE_MS;
+        read_hyprland();
+        redraw = true;
+      } else {
+        if (reconnect_ms < EVENTS_RECONNECT_MAX_MS) {
+          reconnect_ms *= 2;
+          if (reconnect_ms > EVENTS_RECONNECT_MAX_MS)
+            reconnect_ms = EVENTS_RECONNECT_MAX_MS;
+        }
+        reconnect_at = monotonic_ms() + reconnect_ms;
       }
     }
 
